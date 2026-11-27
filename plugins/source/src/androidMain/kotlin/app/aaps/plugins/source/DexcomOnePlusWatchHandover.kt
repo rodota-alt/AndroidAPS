@@ -48,10 +48,12 @@ data class DexcomOnePlusWatchReport(val status: EventData.CgmWatchStatus, val re
  *
  * The watch's readings never come back here. Nothing in this class receives a glucose value.
  *
- * Behaviour follows `G7WatchHandover` in nightscout/AndroidAPS pull request 5397.
+ * Behaviour follows `G7WatchHandover` in nightscout/AndroidAPS pull request 5397 by t1dude.
  *
  * @param transport null on a phone without a watch link, which makes every call here a no-op.
  * @param productionSession reads the production slot's stored sensor, live, on every call.
+ * @param wearPluginEnabled whether the Wear plugin is on. Without it no message reaches a watch, so
+ *   the feature is not offered (see [isOffered]).
  */
 class DexcomOnePlusWatchHandover(
     private val preferences: Preferences,
@@ -59,6 +61,7 @@ class DexcomOnePlusWatchHandover(
     private val aapsLogger: AAPSLogger,
     private val transport: DexcomOnePlusWatchTransport?,
     private val productionSession: () -> OnePlusStoredSession?,
+    private val wearPluginEnabled: () -> Boolean = { true },
     private val nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) {
 
@@ -68,13 +71,21 @@ class DexcomOnePlusWatchHandover(
 
     @Volatile private var lastCorrectionAtMs = 0L
 
+    @Volatile private var lastLoggedWatchReadingAt = 0L
+
     private val _report = MutableStateFlow<DexcomOnePlusWatchReport?>(null)
 
     /** The watch's last report, for the Status screen. Null until the watch has said anything. */
     val report: StateFlow<DexcomOnePlusWatchReport?> = _report.asStateFlow()
 
-    /** False on a phone with no watch link. The feature is then not shown at all. */
+    /** False on a phone with no watch link. Nothing is ever sent then. */
     val isSupported: Boolean get() = transport != null
+
+    /**
+     * Whether the setting and the Status row are shown: a watch link exists and the Wear plugin is on.
+     * Read on every call, so turning the Wear plugin on or off shows or hides them at once.
+     */
+    val isOffered: Boolean get() = isSupported && wearPluginEnabled()
 
     val isEnabled: Boolean get() = preferences.get(DexcomOnePlusBooleanKey.WatchDirect)
 
@@ -102,11 +113,6 @@ class DexcomOnePlusWatchHandover(
         job?.cancel()
         job = null
         if (transport != null && lastSent?.active == true) send(EventData.CgmWatchDirect(active = false), "plugin stopped")
-    }
-
-    fun setEnabled(on: Boolean) {
-        // The preference observer sends the message.
-        preferences.put(DexcomOnePlusBooleanKey.WatchDirect, on)
     }
 
     /** Sends the wanted state only when it changed: a new sensor, a new key, a sensor gone. */
@@ -138,9 +144,23 @@ class DexcomOnePlusWatchHandover(
         val previous = _report.value?.status
         _report.value = DexcomOnePlusWatchReport(status, now)
         if (previous?.state != status.state) aapsLogger.info(LTag.BGSOURCE, "DEXCOM_ONEPLUS_WATCH: watch reports ${status.state}")
+        // One line per reading the watch took from the sensor itself. A reading the watch missed never
+        // shows here, also when the sensor's backfill brings it later: only the newest time is reported.
+        // The backfill copy of a reading can be a few seconds newer than the live one: not a new reading.
+        val readingAt = status.latestReadingAt
+        if (readingAt != null && readingAt - lastLoggedWatchReadingAt > SAME_WATCH_READING_MS) {
+            lastLoggedWatchReadingAt = readingAt
+            aapsLogger.info(LTag.BGSOURCE, "DEXCOM_ONEPLUS_WATCH: watch read the sensor ts=$readingAt ageS=${(now - readingAt) / 1000}")
+        }
         if (DexcomOnePlusWatchDirectRules.shouldCorrect(wanted(), status, lastCorrectionAtMs, now)) {
             lastCorrectionAtMs = now
             resend("watch is out of step")
         }
+    }
+
+    private companion object {
+
+        /** Two reading times from the watch that are closer than this are the same reading. */
+        const val SAME_WATCH_READING_MS = 60_000L
     }
 }

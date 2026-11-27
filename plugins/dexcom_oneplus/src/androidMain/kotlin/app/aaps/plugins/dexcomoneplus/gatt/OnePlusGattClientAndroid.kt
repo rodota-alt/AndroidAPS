@@ -16,6 +16,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import app.aaps.plugins.dexcomoneplus.OnePlusLog
 import app.aaps.plugins.dexcomoneplus.OnePlusLogMarkers
@@ -63,6 +64,15 @@ class OnePlusGattClientAndroid(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val readyLatch = AtomicReferenceLatch()
+
+    /** BALANCED requests sent on the current link by [OnePlusLinkParameterPolicy]; reset in connect(). */
+    @Volatile private var normalRequestsThisLink = 0
+
+    /** The `autoConnect` flag of the connect that is running, see [holdAwakeAfterAutoConnect]. */
+    @Volatile private var connectingWithAutoConnect = false
+
+    /** GATT status of the last STATE_DISCONNECTED of the current link; null after connect() starts. */
+    @Volatile private var lastLinkDownStatus: Int? = null
     /** Tagged Auth/ExtraData frames for KEKS (Ob1 routes by UUID). */
     private val keksQueue = LinkedBlockingQueue<TaggedKeksNotify>(32)
     private val controlQueue = LinkedBlockingQueue<ByteArray>(32)
@@ -128,6 +138,7 @@ class OnePlusGattClientAndroid(
             )
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 connected = true
+                holdAwakeAfterAutoConnect()
                 // Juggluco's Dex/ONE+ path lets the OS negotiate the interval. Forcing HIGH
                 // (7.5 ms) correlated with peer status 19 right after the post-auth 0x4E, so this
                 // is off by default (see [OemDeviceProfile.forceHighConnectionPriority]).
@@ -153,6 +164,7 @@ class OnePlusGattClientAndroid(
                         OnePlusAudioLinkState.describe(appContext, bluetoothManager.adapter),
                 )
                 connected = false
+                lastLinkDownStatus = status
                 readyLatch.fail("disconnected status=$status")
                 completePendingOp(BluetoothGatt.GATT_FAILURE)
                 poisonNotifyQueues()
@@ -167,6 +179,26 @@ class OnePlusGattClientAndroid(
                 return
             }
             g.discoverServices()
+        }
+
+        /**
+         * Android reports the parameters of the link after every change. Not in the public SDK (hidden
+         * since API 26), so it has no `override`; Android still calls it, because it is the same method
+         * of [BluetoothGattCallback].
+         *
+         * Always logged, so the parameters are visible without an HCI snoop log. When the sensor's own
+         * preferred parameters gave the link a peripheral latency, ask for Android's normal ones; a
+         * normal link is left alone. See [OnePlusLinkParameterPolicy].
+         */
+        @Suppress("unused")
+        fun onConnectionUpdated(g: BluetoothGatt, interval: Int, latency: Int, timeout: Int, status: Int) {
+            if (!isCurrentGatt(g)) return
+            OnePlusLog.i("${OnePlusLogMarkers.SESSION}: link params ${OnePlusLinkParameterPolicy.describe(interval, latency, timeout, status)}")
+            if (status != BluetoothGatt.GATT_SUCCESS) return
+            if (OnePlusLinkParameterPolicy.requestNormalAfterUpdate(latency, normalRequestsThisLink)) {
+                normalRequestsThisLink++
+                requestPriority(g, BluetoothGatt.CONNECTION_PRIORITY_BALANCED, "normal (latency $latency)")
+            }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
@@ -268,7 +300,28 @@ class OnePlusGattClientAndroid(
         }
     }
 
+    /**
+     * Keeps the processor awake for a moment after an `autoConnect` brought the link up.
+     *
+     * A watch waits for the sensor with a standing connect and no wake lock, so the device may be
+     * asleep when the sensor connects. The discovery and the notification setup that follow run on
+     * timers, and a suspended processor stretches those (a 500 ms wait took 27.7 s in a field log)
+     * until the sensor gives up. The session takes its own lock when [connect] returns; this one
+     * covers the seconds before that and ends by itself.
+     */
+    private fun holdAwakeAfterAutoConnect() {
+        if (!connectingWithAutoConnect) return
+        try {
+            val power = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+            power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AndroidAPS::DexcomOnePlusLinkUp")
+                .acquire(LINK_UP_WAKE_LOCK_MS)
+        } catch (t: Throwable) {
+            OnePlusLog.w("${OnePlusLogMarkers.SESSION}: link-up wakeLock ${t.message}")
+        }
+    }
+
     override fun connect(deviceAddress: String, autoConnect: Boolean) {
+        connectingWithAutoConnect = autoConnect
         // Close any prior GATT without poisoning queues — then clear. Previously
         // clear()+disconnectInternal() re-inserted empty sentinels so KEKS awaitNotify
         // returned immediately ("notify timeout step=0" in the same ms as Auth write).
@@ -278,6 +331,8 @@ class OnePlusGattClientAndroid(
         controlQueue.clear()
         backfillQueue.clear()
         readyLatch.reset()
+        lastLinkDownStatus = null
+        normalRequestsThisLink = 0
         cccdPhase = CccdPhase.NONE
         pendingPostReadyMtu = false
         pendingOpLatch.reset()
@@ -313,7 +368,7 @@ class OnePlusGattClientAndroid(
             remote.connectGatt(appContext, autoConnect, callback)
         }
         val timeout = if (autoConnect) {
-            profile.connectTimeoutMs.coerceAtLeast(60_000L)
+            maxOf(profile.connectTimeoutMs, profile.autoConnectTimeoutMs)
         } else {
             profile.connectTimeoutMs
         }
@@ -338,10 +393,25 @@ class OnePlusGattClientAndroid(
     }
 
     override fun disconnect() {
+        // Ends a connect that is still waiting, so stop() does not hang for the whole autoConnect
+        // wait (up to [OemDeviceProfile.autoConnectTimeoutMs]). connect() resets the latch first,
+        // so this cannot fail a later connect.
+        readyLatch.fail("disconnect requested")
         disconnectInternal(poisonQueues = true)
     }
 
+    override fun lastLinkDownStatus(): Int? = lastLinkDownStatus
+
     override fun isConnected(): Boolean = connected && gatt != null
+
+    private fun requestPriority(g: BluetoothGatt, priority: Int, why: String) {
+        try {
+            val asked = g.requestConnectionPriority(priority)
+            OnePlusLog.i("${OnePlusLogMarkers.SESSION}: link priority $why asked=$asked")
+        } catch (e: Throwable) {
+            OnePlusLog.w("${OnePlusLogMarkers.SESSION}: link priority $why failed, ${e.javaClass.simpleName}")
+        }
+    }
 
     override fun writeAuthentication(payload: ByteArray?) {
         // Ob1: Authentication uses WRITE_TYPE_DEFAULT.
@@ -1044,6 +1114,9 @@ class OnePlusGattClientAndroid(
 
     companion object {
         private const val GATT_OP_TIMEOUT_MS = 10_000L
+
+        /** Discovery and notification setup took 1.8 s on a Galaxy Watch 5. See [holdAwakeAfterAutoConnect]. */
+        private const val LINK_UP_WAKE_LOCK_MS = 6_000L
         private const val EXTRA_DATA_CHUNK = 20
         private const val EXTRA_DATA_CHUNK_GAP_MS = 40L
         private const val BOND_BONDING_WAIT_MS = 45_000L

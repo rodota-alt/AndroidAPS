@@ -252,6 +252,36 @@ class CommandQueueImplementationTest : TestBaseWithProfile() {
     }
 
     /**
+     * A driver that throws an Error, not an Exception (Combo does when it has no pump). The command was never completed,
+     * so its caller waited for ever: the loop with its lock held, until the app restarted (#5724).
+     */
+    @Test
+    fun `a command whose driver throws an Error fails instead of waiting for ever`() = runTest {
+        testPumpPlugin.duringBolus = { throw Error("There is no currently acquired pump") }
+        lateinit var executor: CommandExecutor
+        commandQueue = CommandQueueImplementation(
+            aapsLogger, rxBus, text, constraintChecker, profileFunction, activePlugin, config, dateUtil,
+            fabricPrivacy, notificationManager, persistenceLayer, decimalFormatter, { pumpEnactResultProvider() },
+            pumpSync, preferences, profileSwitchSilentGate, localAlertUtilsProvider, smsCommunicatorProvider,
+            { executor }, testScope, bolusProgressData, smbPause, { uiInteraction }
+        )
+        executor = CommandExecutor(
+            aapsLogger, fabricPrivacy, commandQueue, rxBus, activePlugin, text, preferences, config, bolusProgressData, TestCommandExecutionPlatform(), notificationManager
+        )
+
+        var result: PumpEnactResult? = null
+        CoroutineScope(Dispatchers.IO).launch { result = commandQueue.bolus(DetailedBolusInfo()) }
+        var waitedMs = 0
+        while (result == null && waitedMs < 8000) {
+            Thread.sleep(100); waitedMs += 100
+        }
+
+        assertThat(result).isNotNull()
+        assertThat(result!!.success).isFalse()
+        assertThat(commandQueue.performing()).isNull()
+    }
+
+    /**
      * A pump that is neither connected nor connecting is asked to connect, and then the command runs. A Medtronic
      * after a failed tune-up reports this now: it reported connecting, so the queue only waited until it timed out
      * and never asked it to connect, and nothing tuned again (#3253).
@@ -1646,6 +1676,35 @@ class CommandQueueImplementationTest : TestBaseWithProfile() {
         // then
         assertThat(commandQueue.size()).isEqualTo(1)
         assertThat(commandQueue.statusInQueue()).isTrue()
+    }
+
+    @Test
+    fun aReadStatusThatWaitsMoreThan15Minutes_isReportedOnce() = runTest {
+        // The queue does not move, and KeepAlive asks for the status every 5 minutes (#5801).
+        backgroundScope.launch { commandQueue.readStatus("waiting") }
+        yield()
+
+        for (minute in 0L..30L step 5) {
+            whenever(dateUtil.now()).thenReturn(now + minute * 60_000L)
+            assertThat(commandQueue.isReadStatusScheduled()).isTrue()
+        }
+
+        verify(fabricPrivacy, times(1)).logCustom("CommandExecutorStuck")
+    }
+
+    @Test
+    fun aReadStatusThatRan_isNotReportedAfterALongGap() = runTest {
+        backgroundScope.launch { commandQueue.readStatus("runs") }
+        yield()
+        assertThat(commandQueue.isReadStatusScheduled()).isTrue()
+        // The executor takes it: it is no longer waiting in the queue.
+        commandQueue.pickup()
+
+        // The next question comes after a long gap, as in Doze (#5801).
+        whenever(dateUtil.now()).thenReturn(now + 20 * 60_000L)
+
+        assertThat(commandQueue.isReadStatusScheduled()).isFalse()
+        verify(fabricPrivacy, never()).logCustom("CommandExecutorStuck")
     }
 
     private class CustomCommand1 : CustomCommand {
